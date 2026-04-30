@@ -13,6 +13,7 @@ rust_library {
     rustlibs: ["libcxx"],
     shared_libs: ["libtpmgenerated"],
     vendor_available: true,
+    min_sdk_version: "34",
 }
 
 // cxxbridge generates C++ code that is included in libtpmgenerated.
@@ -27,6 +28,7 @@ genrule {
 cc_library {
     name: "libtpmgenerated",
     host_supported: true,
+    min_sdk_version: "34",
     shared_libs: [
         "libbase",
         "libcrypto",
