@@ -104,6 +104,7 @@ static const struct ccd_capability_info ti50_cap_info[] = {
 };
 
 #define CR50_CCD_CAP_COUNT CCD_CAP_COUNT
+#define FLASH_PAGE_SIZE	   2048
 
 /*
  * One of the basic assumptions of the code handling multiple ccd_info layouts
@@ -582,7 +583,7 @@ static const struct option_container cmd_line_options[] = {
 	{ { "boot_trace", optional_argument, NULL, 'J' },
 	  "[erase]%Retrieve boot trace from the chip, optionally erasing "
 	  "the trace buffer" },
-	{ { "owner_config", no_argument, NULL, 'j' },
+	{ { "upload_owner_config", no_argument, NULL, 'j' },
 	  "<binary image> is a 2kB blob containing new owners configuration,"
 	  " OpenTitan only" },
 	{ { "get_value", required_argument, NULL, 'K' },
@@ -642,6 +643,15 @@ static const struct option_container cmd_line_options[] = {
 	  "in milliseconds" },
 	{ { "skip_bid_check", no_argument, &skip_bid_check, 1 },
 	  "Skips board id check and sends image to device." },
+	{ { "device_ids", required_argument, NULL, 2 },
+	  "Get the device IDs "
+	  "[get_scratch|get_info|commit|delete_scratch|[id_type:value]" },
+	{ { "strongbox", required_argument, NULL, 3 },
+	  "[enable|disable]%Control strongbox" },
+	{ { "download_owner_config", no_argument, NULL, 4 },
+	  "Read RW owner config into a file, Opentitan only" },
+	{ { "spi_drive", optional_argument, NULL, 5 },
+	  "[spi_drive_setting]%Gets/sets spi_drive" },
 };
 
 /* Helper to print debug messages when verbose flag is specified. */
@@ -931,6 +941,42 @@ static void shut_down(struct usb_endpoint *uep)
 	exit(update_error);
 }
 
+static void print_indented(const char *text, int indent)
+{
+	/* At this point the line is printed up to the indent column. */
+	const char *cursor = text;
+	const char *previous_space = text;
+	const char *line_start = text;
+	int help_string_cols = 90 - indent;
+	int last_index = 0;
+	int i;
+
+	while ((cursor = strchr(cursor, ' ')) != NULL) {
+		last_index = cursor - line_start;
+		if (last_index < help_string_cols) {
+			while (previous_space != cursor)
+				printf("%c", *previous_space++);
+			cursor++;
+			continue;
+		}
+		printf("\n");
+		for (i = 0; i < indent; i++)
+			printf(" ");
+		previous_space++;
+		cursor = previous_space;
+		line_start = previous_space;
+	}
+	if ((last_index + strlen(previous_space)) > (unsigned)help_string_cols) {
+		/* The last word would not fit in the current line. */
+		printf("\n");
+		for (i = 0; i < indent; i++)
+			printf(" ");
+		previous_space++;
+	}
+
+	printf("%s\n", previous_space);
+}
+
 static void usage(int errs)
 {
 	size_t i;
@@ -995,7 +1041,7 @@ static void usage(int errs)
 
 		while (printed_length++ < indent)
 			printf(" ");
-		printf("%s\n", help_text);
+		print_indented(help_text, indent);
 	}
 	printf("\n");
 	exit(errs ? update_error : noop);
@@ -1097,7 +1143,7 @@ static int transfer_block(struct usb_endpoint *uep, struct update_pdu *updu,
 
 	/* Now get the reply. */
 	r = libusb_bulk_transfer(uep->devh, uep->ep_num | 0x80, (void *)&reply,
-				 sizeof(reply), &actual, 1000);
+				 sizeof(reply), &actual, 10000);
 	if (r) {
 		if (r == -7) {
 			fprintf(stderr, "Timeout!\n");
@@ -1706,6 +1752,10 @@ static void get_version(struct transfer_descriptor *td, bool leave_pending)
 	if (td->ep_type == usb_xfer) {
 		struct update_pdu updu;
 
+		/* First clear any stale buffered incoming data */
+		usb_clear_in_buffer(&td->uep);
+
+		/* Then send first update packet to get version info */
 		memset(&updu, 0, sizeof(updu));
 		updu.block_size = htobe32(sizeof(updu));
 		do_xfer(&td->uep, &updu, sizeof(updu), &start_resp,
@@ -1887,7 +1937,7 @@ static void send_owner_config(struct transfer_descriptor *td,
 			      const char *file_name)
 {
 	struct stat st;
-	const size_t config_size = 2048;
+	const size_t config_size = FLASH_PAGE_SIZE;
 	uint8_t config[config_size];
 	FILE *f;
 	uint32_t fake_addr;
@@ -1898,7 +1948,7 @@ static void send_owner_config(struct transfer_descriptor *td,
 		exit(1);
 	}
 
-	if (st.st_size != config_size) {
+	if (st.st_size != (long)config_size) {
 		fprintf(stderr, "Unexpected size %zd of %s\n", st.st_size,
 			file_name);
 		exit(1);
@@ -1934,6 +1984,64 @@ static void send_owner_config(struct transfer_descriptor *td,
 	 */
 	fake_addr = (1 << 31) + (1 << 30) + (3 << 26);
 	transfer_section(td, config, fake_addr, config_size);
+	exit(0);
+}
+
+/*
+ * This function retrieves the owners config from an Opentitan chip.
+ *
+ * The owners config occupies a certain INFO page on the chip, this function
+ * sends requests to the chip to read slices of bytes from the page, each
+ * request containing offset and size of the slice to read.
+ *
+ * To make sure that this could be used over both TPM and USB interfaces the
+ * sizes of slices are limited by 48 bytes, which guarantees that each return
+ * message would fit into a singe 64 byte USB packet.
+ *
+ * Received data is saved in a binary file.
+ */
+static void get_owner_config(struct transfer_descriptor *td,
+			     const char *file_name)
+{
+	size_t index;
+
+	FILE *fp;
+
+	fp = fopen(file_name, "wb");
+	if (fp == NULL) {
+		fprintf(stderr, "Error opening %s\n", file_name);
+		exit(1);
+	}
+
+	for (index = 0; index < FLASH_PAGE_SIZE;) {
+		uint8_t buf[48]; /* Max size of one slice read from the chip. */
+		/* Do not try reading more than one page. */
+		size_t chunk_size = MIN(sizeof(buf), FLASH_PAGE_SIZE - index);
+		struct vendor_cc_get_owners_config get_conf = { index,
+								chunk_size };
+		uint32_t rv;
+		size_t byte_count = chunk_size;
+
+		rv = send_vendor_command(td, VENDOR_CC_READ_OWNERS_CONFIG,
+					 &get_conf, sizeof(get_conf), buf,
+					 &byte_count);
+		if (rv || byte_count != chunk_size) {
+			fprintf(stderr, "%s: Error %#x\n", __func__, rv);
+			break;
+		}
+		if (fwrite(buf, 1, chunk_size, fp) != chunk_size) {
+			fprintf(stderr, "Failed to save config at offset %zd\n",
+				index);
+			break;
+		}
+		index += chunk_size;
+	}
+
+	fclose(fp);
+	if (index != FLASH_PAGE_SIZE) {
+		remove(file_name);
+		exit(1);
+	}
 	exit(0);
 }
 
@@ -2525,13 +2633,13 @@ static int show_headers_versions(const struct image *image,
 		/* Print the devid if any slot has a non-zero devid. */
 		print_devid |= dev_id0_[slot_idx] | dev_id1_[slot_idx];
 		/*
-		 * If board ID is a 4-uppercase-letter string (as it ought to
+		 * If board ID is a 4-alphanumeric string (as it ought to
 		 * be), print it as 4 letters, otherwise print it as an 8-digit
 		 * hex.
 		 */
 		cur_bid = bid[slot_idx].id;
 		for (j = 0; j < sizeof(cur_bid); ++j)
-			if (!isupper(((const char *)&cur_bid)[j]))
+			if (!isalnum(((const char *)&cur_bid)[j]))
 				break;
 
 		if (j == sizeof(cur_bid)) {
@@ -3482,7 +3590,7 @@ static int process_get_apro_hash(struct transfer_descriptor *td)
 	}
 	printf("digest: ");
 	for (i = 0; i < SHA256_DIGEST_SIZE; i++)
-		printf("%x", response[i]);
+		printf("%02x", response[i]);
 	printf("\n");
 	return 0;
 }
@@ -3876,12 +3984,28 @@ static int process_get_boot_mode(struct transfer_descriptor *td)
 	return 0;
 }
 
-static void get_bid(struct transfer_descriptor *td, struct board_id *bid)
+/* Returns true the BID was successfully read from the GSC */
+static bool get_bid(struct transfer_descriptor *td, struct board_id *bid)
 {
+	int rv;
 	size_t response_size = sizeof(*bid);
 
-	send_vendor_command(td, VENDOR_CC_GET_BOARD_ID, bid, response_size, bid,
-			    &response_size);
+	rv = send_vendor_command(td, VENDOR_CC_GET_BOARD_ID, bid, response_size,
+				 bid, &response_size);
+	if (rv) {
+		/* b/424475170 H1 will return NO_SUCH_COMMAND if there's */
+		/* currently a BID mismatch. */
+		if (gsc_dev == GSC_DEVICE_H1 &&
+		    rv == VENDOR_RC_NO_SUCH_COMMAND) {
+			fprintf(stderr,
+				"error reading board id %d: H1 no "
+				"such VC\n",
+				rv);
+			return false;
+		}
+		fprintf(stderr, "Error %d reading board id\n", rv);
+		exit(update_error);
+	}
 
 	if (response_size != sizeof(*bid)) {
 		fprintf(stderr,
@@ -3895,6 +4019,7 @@ static void get_bid(struct transfer_descriptor *td, struct board_id *bid)
 	bid->type = be32toh(bid->type);
 	bid->type_inv = be32toh(bid->type_inv);
 	bid->flags = be32toh(bid->flags);
+	return true;
 }
 
 void process_bid(struct transfer_descriptor *td,
@@ -3902,7 +4027,8 @@ void process_bid(struct transfer_descriptor *td,
 		 bool show_machine_output)
 {
 	if (bid_action == bid_get) {
-		get_bid(td, bid);
+		if (!get_bid(td, bid))
+			exit(update_error);
 
 		if (show_machine_output) {
 			print_machine_output("BID_TYPE", "%08x", bid->type);
@@ -3911,7 +4037,7 @@ void process_bid(struct transfer_descriptor *td,
 			print_machine_output("BID_FLAGS", "%08x", bid->flags);
 
 			for (int i = 0; i < 4; i++) {
-				if (!isupper(((const char *)bid)[i])) {
+				if (!isalnum(((const char *)bid)[i])) {
 					print_machine_output("BID_RLZ", "%s",
 							     "????");
 					return;
@@ -4020,6 +4146,49 @@ static void process_sn_inc_rma(struct transfer_descriptor *td, uint8_t arg)
 		exit(update_error);
 	}
 }
+
+/* Get/Set the SPI drive value. */
+static int process_spi_drive(struct transfer_descriptor *td, char *arg)
+{
+	char *e;
+	uint8_t drive = 0;
+	size_t expected_response_size = 0;
+	int message_size = 0;
+	int rv;
+	uint8_t spi_drive_response;
+	size_t response_size = sizeof(spi_drive_response);
+
+	if (arg) {
+		drive = strtoul(arg, &e, 10);
+		if (*e) {
+			fprintf(stderr, "invalid spi drive value \"%s\"\n",
+				arg);
+			return update_error;
+		}
+		expected_response_size = 0;
+		message_size = sizeof(drive);
+	} else {
+		expected_response_size = 1;
+		message_size = 0;
+	}
+
+	rv = send_vendor_command(td, VENDOR_CC_SPI_DRIVE, &drive, message_size,
+				 &spi_drive_response, &response_size);
+	if (rv) {
+		fprintf(stderr, "Error %d while sending vendor command\n", rv);
+		return update_error;
+	}
+
+	if (response_size != expected_response_size) {
+		fprintf(stderr, "Unexpected spi drive response");
+		exit(update_error);
+	}
+	if (response_size == 0)
+		return 0;
+	print_machine_output("SPI_DRIVE", "%u", spi_drive_response);
+	return 0;
+}
+
 
 /* Get/Set the primary seed of the info1 manufacture state. */
 static int process_endorsement_seed(struct transfer_descriptor *td,
@@ -4171,6 +4340,41 @@ static void process_rma(struct transfer_descriptor *td, const char *authcode,
 		exit(update_error);
 	}
 	printf("RMA unlock succeeded.\n");
+}
+
+/* Enable or disable strongbox. */
+static int process_set_strongbox(struct transfer_descriptor *td, uint8_t arg)
+{
+	char *cmd_str;
+	int rv;
+	/*
+	 * Set strongbox state support was added in 0.{5,6}.322. Don't run the
+	 * command if the Cr50 image does not support it.
+	 * TODO(b/466410556): Remove this check after Q2 2026 when the cr50
+	 * support has been out for a while.
+	 */
+	if (targ.shv[1].major < 5 ||
+	    (targ.shv[1].major < 7 && targ.shv[1].minor < 320)) {
+		printf("%s: skip command\n", __func__);
+		return 0;
+	}
+	if (arg)
+		cmd_str = "en";
+	else
+		cmd_str = "dis";
+
+	printf("%sabling strongbox\n", cmd_str);
+	rv = send_vendor_command(td, VENDOR_CC_SET_STRONGBOX_STATE, &arg,
+				 sizeof(arg), NULL, 0);
+	if (rv) {
+		fprintf(stderr,
+			"Failed %sabling strongbox\nvc error "
+			"%d\n",
+			cmd_str, rv);
+		return update_error;
+	}
+	printf("Strongbox %sable succeeded.\n", cmd_str);
+	return 0;
 }
 
 /*
@@ -4623,7 +4827,7 @@ static int getopt_all(int argc, char *argv[])
 static int get_crashlog(struct transfer_descriptor *td)
 {
 	uint32_t rv;
-	uint8_t response[2048] = { 0 };
+	uint8_t response[FLASH_PAGE_SIZE] = { 0 };
 	size_t response_size = sizeof(response);
 
 	rv = send_vendor_command(td, VENDOR_CC_GET_CRASHLOG, NULL, 0, response,
@@ -4645,7 +4849,7 @@ static int get_crashlog(struct transfer_descriptor *td)
 static int get_console_logs(struct transfer_descriptor *td, bool *empty)
 {
 	uint32_t rv;
-	uint8_t response[2048] = { 0 };
+	uint8_t response[FLASH_PAGE_SIZE] = { 0 };
 	size_t response_size = sizeof(response);
 
 	rv = send_vendor_command(td, VENDOR_CC_GET_CONSOLE_LOGS, NULL, 0,
@@ -4844,6 +5048,250 @@ static int process_ti50_get_metrics(struct transfer_descriptor *td,
 	return 0;
 }
 
+static void print_ti50_device_id_field(const char *name,
+				       struct ti50_device_ids_field id,
+				       bool show_machine_output)
+{
+	if (show_machine_output) {
+		printf("FIELD_%s_SIZE=%u\n", name, id.size);
+		printf("FIELD_%s=", name);
+	} else {
+		printf("%12s (%3u): ", name, id.size);
+	}
+	if (id.size == 0xff) {
+		printf("__unset__\n");
+		return;
+	}
+	if (id.size > TI50_DEVICE_ID_MAX_STR_LEN) {
+		printf("invalid\n");
+		return;
+	}
+	printf("%.*s\n", id.size, id.value);
+}
+
+static void print_ti50_device_id_header(struct ti50_device_ids_response *ids,
+					bool show_machine_output)
+{
+	const char *valid = ids->header.status == 0 ? "Y" : "N";
+	const char *finalized = ids->header.storage_type == STORAGE_INFO ? "Y" :
+									   "N";
+	uint16_t size = ids->header.data_size[0] |
+			(ids->header.data_size[1] << 8);
+
+	if (ids->header.version == TI50_DEVICE_IDS_VERSION_UNSET) {
+		if (show_machine_output) {
+			printf("STATUS=unset\n");
+			printf("VALID=N\n");
+		} else {
+			printf("Unset\n");
+		}
+	}
+
+	if (show_machine_output) {
+		print_machine_output("VERSION", "%u", ids->header.version);
+		print_machine_output("STATUS", "%u", ids->header.status);
+		print_machine_output("VALID", "%s", valid);
+		print_machine_output("FINALIZED", "%s", finalized);
+		print_machine_output("STORAGE_TYPE", "%u",
+				     ids->header.storage_type);
+		print_machine_output("INFO_STORAGE", "%s",
+				     ids->header.storage_type == 2 ? "Y" : "N");
+		print_machine_output("SCRATCH_STORAGE", "%s",
+				     ids->header.storage_type == 1 ? "Y" : "N");
+		print_machine_output("FIELD_COUNT", "%u",
+				     ids->header.field_count);
+		print_machine_output("TOTAL_FIELDS_SIZE", "%u", size);
+	} else {
+		printf("Version: %u\n", ids->header.version);
+		printf("Status: %u\n", ids->header.status);
+		printf("Valid: %s\n", valid);
+		printf("Finalized: %s\n", finalized);
+		printf("Storage Type: %u\n", ids->header.storage_type);
+		printf("Field Count: %u\n", ids->header.field_count);
+		printf("Total Fields Size: %u\n", size);
+	}
+}
+
+const struct ti50_device_id_field_info ti50_device_id_fields[] = {
+	{ "BRAND", DEVICE_ID_BRAND },
+	{ "DEVICE", DEVICE_ID_DEVICE },
+	{ "PRODUCT", DEVICE_ID_PRODUCT },
+	{ "MANUFACTURER", DEVICE_ID_MANUFACTURER },
+	{ "MODEL", DEVICE_ID_MODEL },
+	{ "SN", DEVICE_ID_SN },
+	{ "IMEI", DEVICE_ID_IMEI },
+	{ "MEID", DEVICE_ID_MEID },
+};
+BUILD_ASSERT(ARRAY_SIZE(ti50_device_id_fields) == TI50_DEVICE_ID_COUNT);
+
+/*
+ * Print the full device IDs struct
+
+ * - success the everything was ok.
+ * - 1 if the IDs had an unsupported version.
+ */
+static int print_ti50_device_ids(struct ti50_device_ids_response *ids,
+				 bool show_machine_output)
+{
+	size_t i;
+
+	if (ids->header.version == 0xff) {
+		printf("fields unset");
+		return 0;
+	}
+	if (ids->header.version != TI50_DEVICE_IDS_VERSION) {
+		printf("unsupported device ids version");
+		return 1;
+	}
+
+	for (i = 0; i < ARRAY_SIZE(ti50_device_id_fields); i++) {
+		print_ti50_device_id_field(ti50_device_id_fields[i].name,
+					   ids->ids[i], show_machine_output);
+	}
+	return 0;
+}
+
+/*
+ * Get device IDs.
+ *
+ * Get the ids stored in INFO or NVMEM with "get_info" and "get_scratch".
+
+ * - success the get command ran without errors and the device ids were printed.
+ * - various errors if getting the device id is not allowed or something
+ *   goes wrong on Ti50
+ */
+static int process_ti50_get_device_ids(struct transfer_descriptor *td,
+				       uint8_t subcmd, bool show_machine_output)
+{
+	uint32_t rv;
+	/* Allocate extra space in case future versions add more data. */
+	struct ti50_device_ids_response response[4];
+	size_t response_size = sizeof(response);
+
+	rv = send_vendor_command(td, VENDOR_CC_GET_DEVICE_IDS, &subcmd,
+				 sizeof(subcmd), (uint8_t *)&response,
+				 &response_size);
+	if (rv != VENDOR_RC_SUCCESS) {
+		printf("Get device ids failed. (%X)\n", rv);
+		return update_error;
+	}
+
+	if (response_size != sizeof(struct ti50_device_ids_header) &&
+	    response_size < sizeof(struct ti50_device_ids_response)) {
+		printf("Unexpected response size. (%zu)\n", response_size);
+		printf("expected (%zu)\n",
+		       sizeof(struct ti50_device_ids_response));
+		printf("expected (%zu)\n",
+		       sizeof(struct ti50_device_ids_field));
+		return 2;
+	}
+
+	print_ti50_device_id_header((struct ti50_device_ids_response *)response,
+				    show_machine_output);
+	if (response_size == sizeof(struct ti50_device_ids_header)) {
+		printf("no data");
+		return 0;
+	}
+	return print_ti50_device_ids(
+		(struct ti50_device_ids_response *)response,
+		show_machine_output);
+}
+
+/*
+ * Get or set the GSC device IDs.
+ *
+ * Get the ids stored in INFO or NVMEM with "get_info" and "get_scratch".
+ *
+ * Commit the device IDs with the "commit" arg.
+ *
+ * Delete the IDs stored in scratch with "delete_scratch"
+ *
+ * Set device id fields by passing in <field ID>:<value>. The field ID is
+ * case insensitive. Gsctool passes the value as is.
+ *   - BRAND:<value>
+ *   - DEVICE:<value>
+ *   - PRODUCT:<value>
+ *   - MANUFACTURER:<value>
+ *   - MODEL:<value>
+ *   - SN:<value>
+ *   - IMEI:<value>
+ *   - MEID:<value>
+ * ex: gsctool --device_ids "brand:AbcD" will set the brand to "AbcD".
+
+ * - success the get or set device command ran without errors.
+ * - various errors if setting the device id is not allowed or something
+ *   goes wrong on Ti50
+ */
+static int process_ti50_device_ids(struct transfer_descriptor *td,
+				   const char *arg, bool show_machine_output)
+{
+	const char *colon;
+	size_t len;
+	size_t i;
+	uint32_t rv;
+	bool found_id = false;
+	struct ti50_device_ids_request request;
+	size_t request_size;
+
+	if (!arg) {
+		return update_error;
+	} else if (!strcasecmp("get_info", arg)) {
+		return process_ti50_get_device_ids(td, STORAGE_INFO,
+						   show_machine_output);
+	} else if (!strcasecmp("get_scratch", arg)) {
+		return process_ti50_get_device_ids(td, STORAGE_NVMEM,
+						   show_machine_output);
+	} else if (!strcasecmp("commit", arg)) {
+		request.subcmd = DEVICE_ID_COMMIT;
+		request_size = 1;
+	} else if (!strcasecmp("delete_scratch", arg)) {
+		request.subcmd = DEVICE_ID_DELETE_SCRATCH;
+		request_size = 1;
+	} else {
+		/*
+		 * Validate the parameter, for starters make sure that the colon
+		 * symbol is present and is neither the first nor the last
+		 * character in the string.
+		 */
+		colon = strchr(arg, ':');
+		if (!colon || (colon == arg)) {
+			fprintf(stderr, "Misformatted device id arg: %s\n",
+				arg);
+			return update_error;
+		}
+
+		len = colon - arg;
+		for (i = 0; i < ARRAY_SIZE(ti50_device_id_fields); i++) {
+			if (!strncasecmp(ti50_device_id_fields[i].name, arg,
+					 len)) {
+				request.subcmd =
+					ti50_device_id_fields[i].subcmd;
+				found_id = true;
+			}
+		}
+		if (!found_id) {
+			printf("Could not find id type from %s\n", arg);
+			return update_error;
+		}
+		len = strlen(arg) - len - 1;
+		if (len > TI50_DEVICE_ID_MAX_STR_LEN) {
+			printf("arg too long: max len %u got %zu %s\n",
+			       TI50_DEVICE_ID_MAX_STR_LEN, len, colon + 1);
+			return update_error;
+		}
+		request.size = len;
+		memcpy(request.value, colon + 1, request.size);
+		request_size = sizeof(request);
+	}
+	rv = send_vendor_command(td, VENDOR_CC_SET_DEVICE_IDS, &request,
+				 request_size, NULL, NULL);
+	if (rv != VENDOR_RC_SUCCESS) {
+		printf("Set device ids failed. (%X)\n", rv);
+		return update_error;
+	}
+	return 0;
+}
+
 static int process_cr50_get_metrics(struct transfer_descriptor *td,
 				    bool show_machine_output)
 {
@@ -4871,7 +5319,7 @@ static int process_cr50_get_metrics(struct transfer_descriptor *td,
 	stats.version = be32toh(stats.version);
 	stats.reset_src = be32toh(stats.reset_src);
 	stats.brdprop = be32toh(stats.brdprop);
-	stats.reset_time_s = be64toh(stats.reset_time_s);
+	stats.reset_time_s = be32toh(stats.reset_time_s);
 	stats.cold_reset_time_s = be32toh(stats.cold_reset_time_s);
 	stats.misc_status = be32toh(stats.misc_status);
 
@@ -4898,6 +5346,14 @@ static int process_cr50_get_metrics(struct transfer_descriptor *td,
 	       (stats.misc_status >> CR50_METRICSV_CCD_MODE_EN_SHIFT) & 1);
 	printf("   ambigous straps:   %7d\n",
 	       (stats.misc_status >> CR50_METRICSV_AMBIGUOUS_STRAP_SHIFT) & 1);
+	/*
+	 * SB status bits were added in metrics version 2. Before that they were
+	 * unset, so the status is accurate.
+	 */
+	printf("   sb disable: %14d\n",
+	       (stats.misc_status >> CR50_METRICSV_SB_DISABLE_SHIFT) & 1);
+	printf("   sb enable: %15d\n",
+	       (stats.misc_status >> CR50_METRICSV_SB_ENABLE_SHIFT) & 1);
 
 	return 0;
 }
@@ -5107,6 +5563,8 @@ int main(int argc, char *argv[])
 	uint8_t sn_bits_arg[SN_BITS_SIZE];
 	int sn_inc_rma = 0;
 	uint8_t sn_inc_rma_arg = 0;
+	char *spi_drive_arg = NULL;
+	bool spi_drive = false;
 	int erase_ap_ro_hash = 0;
 	int set_capability = 0;
 	const char *capability_parameter = "";
@@ -5116,6 +5574,8 @@ int main(int argc, char *argv[])
 	int get_console = 0;
 	int factory_config = 0;
 	int set_factory_config = 0;
+	bool parse_device_ids = false;
+	char *device_ids_arg = "";
 	uint64_t factory_config_arg = 0;
 	int get_time = 0;
 	bool get_boot_trace = false;
@@ -5124,20 +5584,31 @@ int main(int argc, char *argv[])
 	bool get_chassis_open = false;
 	bool get_dev_ids = false;
 	bool get_aprov_reset_counts = false;
+	bool set_strongbox = false;
+	uint8_t set_strongbox_arg = 0;
 	int upload_owner_config = 0;
+	int download_owner_config = 0;
 
 	/*
 	 * All options which result in setting a Boolean flag to True, along
 	 * with addresses of the flags. Terminated by a zeroed entry.
 	 */
 	const struct options_map omap[] = {
-		{ 'b', &binary_vers },	    { 'c', &corrupt_inactive_rw },
-		{ 'f', &show_fw_ver },	    { 'g', &get_boot_mode },
-		{ 'H', &erase_ap_ro_hash }, { 'j', &upload_owner_config },
-		{ 'k', &ccd_lock },	    { 'o', &ccd_open },
-		{ 'P', &password },	    { 'p', &td.post_reset },
-		{ 'U', &ccd_unlock },	    { 'u', &td.upstart_mode },
-		{ 'V', &verbose_mode },	    {},
+		{ 'b', &binary_vers },
+		{ 'c', &corrupt_inactive_rw },
+		{ 'f', &show_fw_ver },
+		{ 'g', &get_boot_mode },
+		{ 'H', &erase_ap_ro_hash },
+		{ 'j', &upload_owner_config },
+		{ 'k', &ccd_lock },
+		{ 'o', &ccd_open },
+		{ 'P', &password },
+		{ 'p', &td.post_reset },
+		{ 4, &download_owner_config },
+		{ 'U', &ccd_unlock },
+		{ 'u', &td.upstart_mode },
+		{ 'V', &verbose_mode },
+		{},
 	};
 
 	/*
@@ -5166,6 +5637,27 @@ int main(int argc, char *argv[])
 		if (check_boolean(omap, i))
 			continue;
 		switch (i) {
+		case 2:
+			parse_device_ids = true;
+			device_ids_arg = optarg;
+			break;
+		case 3:
+			set_strongbox = true;
+			if (!strcasecmp(optarg, "enable")) {
+				set_strongbox_arg = 1;
+			} else if (!strcasecmp(optarg, "disable")) {
+				set_strongbox_arg = 0;
+			} else {
+				fprintf(stderr,
+					"Invalid strongbox argument: \"%s\"\n",
+					optarg);
+				errorcnt++;
+			}
+			break;
+		case 5:
+			spi_drive_arg = optarg;
+			spi_drive = true;
+			break;
 		case 'A':
 			get_apro_hash = 1;
 			break;
@@ -5463,7 +5955,8 @@ int main(int argc, char *argv[])
 	    !show_fw_ver && !sn_bits && !sn_inc_rma && !start_apro_verify &&
 	    !openbox_desc_file && !tstamp && !tpm_mode && (wp == WP_NONE) &&
 	    !get_chassis_open && !get_dev_ids && !get_aprov_reset_counts &&
-	    !upload_owner_config) {
+	    !upload_owner_config && !parse_device_ids && !set_strongbox &&
+	    !download_owner_config && !spi_drive) {
 		num_images = argc - optind;
 		if (num_images <= 0) {
 			fprintf(stderr,
@@ -5508,11 +6001,11 @@ int main(int argc, char *argv[])
 	     !!get_boot_mode + !!openbox_desc_file + !!factory_mode +
 	     (wp != WP_NONE) + !!get_endorsement_seed + !!erase_ap_ro_hash +
 	     !!set_capability + !!get_clog + !!get_console +
-	     !!upload_owner_config) > 1) {
+	     !!upload_owner_config + !!download_owner_config) > 1) {
 		fprintf(stderr,
 			"Error: options "
-			"-e, -F, -g, -H, -I, -i, -j -k, -L, -l, -O, -o, -P, -r,"
-			"-U, -x and -w are mutually exclusive\n");
+			"-e, -F, -g, -H, -I, -i, -j -k, -L, -l, -O, -o, -P, -Q,"
+			"-r, -U, -x and -w are mutually exclusive\n");
 		exit(update_error);
 	}
 
@@ -5554,20 +6047,23 @@ int main(int argc, char *argv[])
 	/* Perform run selection of GSC device now that we have a connection */
 	gsc_dev = determine_gsc_type(&td);
 
-	if (upload_owner_config) {
+	if (upload_owner_config || download_owner_config) {
 		if (gsc_dev != GSC_DEVICE_NT) {
-			fprintf(stderr, "Owner's config can be uploaded only "
+			fprintf(stderr, "Owner's config exists only "
 					"on opentitan devices\n");
 			exit(1);
 		}
 
 		if ((argc - optind) != 1) {
 			fprintf(stderr,
-				"A single owner's config file is required\n");
+				"Owner's config file name is required\n");
 			exit(1);
 		}
 
-		send_owner_config(&td, argv[optind]);
+		if (download_owner_config)
+			get_owner_config(&td, argv[optind]);
+		else
+			send_owner_config(&td, argv[optind]);
 	}
 
 	if (openbox_desc_file)
@@ -5587,8 +6083,12 @@ int main(int argc, char *argv[])
 		process_bid(&td, bid_action, &bid, show_machine_output);
 
 	/* Get the board id if there are images and we didn't just get it */
-	if (images && bid_action != bid_get)
-		get_bid(&td, &bid);
+	if (images && bid_action != bid_get) {
+		if (!get_bid(&td, &bid)) {
+			printf("unable to read the H1 bid. Skip BID check\n");
+			skip_bid_check = true;
+		}
+	}
 
 	if (get_endorsement_seed)
 		exit(process_endorsement_seed(&td, endorsement_seed_str));
@@ -5610,6 +6110,15 @@ int main(int argc, char *argv[])
 	if (get_aprov_reset_counts)
 		exit(process_get_aprov_reset_counts(&td));
 
+	if (parse_device_ids) {
+		if (!is_ti50_device()) {
+			printf("Not supported on Cr50\n");
+			exit(1);
+		}
+		exit(process_ti50_device_ids(&td, device_ids_arg,
+					     show_machine_output));
+	}
+
 	if (corrupt_inactive_rw)
 		invalidate_inactive_rw(&td);
 
@@ -5627,6 +6136,22 @@ int main(int argc, char *argv[])
 
 	if (sn_inc_rma)
 		process_sn_inc_rma(&td, sn_inc_rma_arg);
+
+	if (spi_drive) {
+		if (!is_ti50_device()) {
+			printf("spi_drive not supported on Cr50\n");
+			exit(1);
+		}
+		exit(process_spi_drive(&td, spi_drive_arg));
+	}
+
+	if (set_strongbox) {
+		if (is_ti50_device()) {
+			printf("set strongbox not supported on Ti50\n");
+			exit(1);
+		}
+		exit(process_set_strongbox(&td, set_strongbox_arg));
+	}
 
 	if (get_apro_hash)
 		exit(process_get_apro_hash(&td));
