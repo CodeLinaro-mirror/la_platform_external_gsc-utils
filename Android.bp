@@ -49,6 +49,7 @@ genrule {
 cc_binary {
     name: "gsctool",
     defaults: ["gsctool_defaults"],
+    ota_recovery_ramdisk_available: true,
     srcs: [
         "extra/usb_updater/*.c",
         "util/usb_if.c",
