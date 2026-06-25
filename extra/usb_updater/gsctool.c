@@ -584,7 +584,10 @@ static const struct option_container cmd_line_options[] = {
 	  "[erase]%Retrieve boot trace from the chip, optionally erasing "
 	  "the trace buffer" },
 	{ { "upload_owner_config", no_argument, NULL, 'j' },
-	  "<binary image> is a 2kB blob containing new owners configuration,"
+	  "<binary image> is a blob containing either new owners configuration"
+	  " or an NT detached signature, OpenTitan only" },
+	{ { "upload_boot_svc_msg", no_argument, NULL, 'N' },
+	  "<binary image> is a 256B blob containing boot svc message,"
 	  " OpenTitan only" },
 	{ { "get_value", required_argument, NULL, 'K' },
 	  "[chassis_open|dev_ids]%Get properties values" },
@@ -1925,22 +1928,30 @@ static int supports_reordered_section_updates(struct signed_header_version *rw)
 }
 
 /*
- * Owner configuration updates on the NT chip can be triggered by placing a
- * properly signed ownership config blob into a certain INFO page on the
- * device.
+ * Boot services messages are a means of communicating between the owner code
+ * and ROM_EXT on Opentitan. The messages are supposed to be up to 256 bytes
+ * in size, on the chip they are placed into so called retention SRAM before
+ * resetting the chip, this triggers ROM_EXT action as requested by the
+ * message.
  *
- * The signed config blob is expected to be stored in the passed in file. This
- * function always terminates the program with exit code indicating
- * success/failure.
+ * Destination address value of 0x9000_0000 is used to indicate to the chip
+ * that the following data is meant to be written into the retention SRAM
+ * instead of flash.
+ *
+ * The signed boot services message is expected to be stored in the passed in
+ * file. This function always terminates the program with exit code indicating
+ * success/failure. Note that upon receiving this message the chip resets
+ * after confirming message reception to the host.
  */
-static void send_owner_config(struct transfer_descriptor *td,
+static void send_boot_svc_msg(struct transfer_descriptor *td,
 			      const char *file_name)
 {
+#define BOOT_SVC_MAX_MSG_SIZE  256
+#define BOOT_SVC_MSG_BASE_ADDR 0x90000000
+
 	struct stat st;
-	const size_t config_size = FLASH_PAGE_SIZE;
-	uint8_t config[config_size];
 	FILE *f;
-	uint32_t fake_addr;
+	uint8_t boot_svc_msg[BOOT_SVC_MAX_MSG_SIZE];
 
 	/* Make sure the file is there and passes basic sаnity test. */
 	if (stat(file_name, &st) != 0) {
@@ -1948,7 +1959,99 @@ static void send_owner_config(struct transfer_descriptor *td,
 		exit(1);
 	}
 
-	if (st.st_size != (long)config_size) {
+	if (st.st_size > (long)sizeof(boot_svc_msg)) {
+		fprintf(stderr,
+			"Unexpected size %zd of %s, expected below %zu\n",
+			st.st_size, file_name, sizeof(boot_svc_msg) + 1);
+		exit(1);
+	}
+
+	f = fopen(file_name, "rb");
+	if (!f) {
+		fprintf(stderr, "Failed to open  %s\n", file_name);
+		exit(1);
+	}
+	if (fread(boot_svc_msg, 1, st.st_size, f) != (size_t)st.st_size) {
+		fclose(f);
+		fprintf(stderr, "Failed to read  %s\n", file_name);
+		exit(1);
+	}
+	fclose(f);
+
+	setup_connection(td);
+
+	/*
+	 * Use the virtual address dedicated to transferring boot svc
+	 * messages.
+	 */
+	transfer_section(td, boot_svc_msg, BOOT_SVC_MSG_BASE_ADDR, st.st_size);
+	exit(0);
+}
+
+/*
+ * Owner configuration updates on the NT chip involve either placing a
+ * properly signed ownership config blob into a certain INFO page on the
+ * device, or in case of hybrid (ECDSA and SPX) signing - sending detached
+ * signatures to the device.
+ *
+ * The config page is handled on the chip in a special way, it does not
+ * require a valid image header. The detached signatures are sent as regular
+ * image updates, they do have to have a valid image header.
+
+ * Since the signature in the flash has to be aligned at the page boundary,
+ * the preamble in the passed in file is 2K in size, the first 1k of which is
+ * a rudimentary image header, it has enough fields set for the chip to accept
+ * it into the flash, the second 1K is empty and just provides alignment.
+ *
+ * Thus the input file is either the config page image (up to 2K) or one or
+ * two detached signatures, sizes exactly 10240 or 18432 bytes.
+ *
+ * This function always terminates the program with exit code indicating
+ * success/failure received from the chip.
+ */
+static void send_owner_config(struct transfer_descriptor *td,
+			      const char *file_name)
+{
+#define DETACHED_SIG_SIZE 8192
+	struct stat st;
+	uint8_t config[FLASH_PAGE_SIZE + DETACHED_SIG_SIZE * 2];
+	FILE *f;
+	uint32_t fake_addr;
+	size_t config_size;
+
+	/* Make sure the file is there and passes basic sаnity test. */
+	if (stat(file_name, &st) != 0) {
+		fprintf(stderr, "File %s not found\n", file_name);
+		exit(1);
+	}
+
+	config_size = st.st_size;
+	if (config_size <= 2048) {
+		/*
+		 * This is a config page. Encode the destination Info page
+		 * into the flat 32 bit value passed as the address in the PDU
+		 * header.
+		 *
+		 * The encoding is as follows:
+		 * Bit 31 set to 1 means that this is an Info page address
+		 * Bit 30 indicates the flash bank, 0 or 1
+		 * Bits 26..29 indicate the page number in the bank
+		 * Bits 0..25 are used for offset in the page, 11 bits is enough
+		 *     to cover the entire page address range (2k)
+		 *
+		 * The info page used for storing owners config updates is Page
+		 * 3 in Bank 1
+		 */
+		fake_addr = (1 << 31) + (1 << 30) + (3 << 26);
+	} else if (config_size == (sizeof(config) - DETACHED_SIG_SIZE) ||
+		   config_size == sizeof(config)) {
+		/*
+		 * This a single or double detached signature, it can be
+		 * anywhere in flash, let's send it to the base address of the
+		 * inactive RW.
+		 */
+		fake_addr = td->rw_offset;
+	} else {
 		fprintf(stderr, "Unexpected size %zd of %s\n", st.st_size,
 			file_name);
 		exit(1);
@@ -1966,23 +2069,6 @@ static void send_owner_config(struct transfer_descriptor *td,
 	}
 	fclose(f);
 
-	setup_connection(td);
-
-	/*
-	 * Encode the destination Info page into the flat 32 bit value passed
-	 * as the address in the PDU header.
-	 *
-	 * The encoding is as follows:
-	 * Bit 31 set to 1 means that this is an Info page address
-	 * Bit 30 indicates the flash bank, 0 or 1
-	 * Bits 26..29 indicate the page number in the bank
-	 * Bits 0..25 are used for offset in the page, 11 bits is enough to
-	 *     cover the entire page address range (2k)
-	 *
-	 * The info page used for storing owners config updates is Page 3 in
-	 * Bank 1
-	 */
-	fake_addr = (1 << 31) + (1 << 30) + (3 << 26);
 	transfer_section(td, config, fake_addr, config_size);
 	exit(0);
 }
@@ -2128,7 +2214,7 @@ uint32_t send_vendor_command(struct transfer_descriptor *td,
 			     size_t command_body_size, void *response,
 			     size_t *response_size)
 {
-	int32_t rv;
+	int32_t rv = 0;
 
 	if (td->ep_type == usb_xfer) {
 		/*
@@ -3113,6 +3199,8 @@ static void print_ccd_info(void *response, size_t response_size,
 					     "Set" :
 					     "None";
 	if (show_machine_output) {
+		int factory_mode = ccd_info.ccd_flags &
+				   CCD_FLAG_FACTORY_MODE_ENABLED;
 		print_machine_output("STATE", "%s", state);
 		print_machine_output("PASSWORD", "%s", password);
 		print_machine_output("CCD_FLAGS", "%#06x", ccd_info.ccd_flags);
@@ -3120,10 +3208,13 @@ static void print_ccd_info(void *response, size_t response_size,
 			"CCD_FLAG_TESTLAB_MODE", "%c",
 			(ccd_info.ccd_flags & CCD_FLAG_TEST_LAB) ? 'Y' : 'N');
 		print_machine_output("CCD_FLAG_FACTORY_MODE", "%c",
-				     (ccd_info.ccd_flags &
-				      CCD_FLAG_FACTORY_MODE_ENABLED) ?
-					     'Y' :
-					     'N');
+				     factory_mode ? 'Y' : 'N');
+		print_machine_output(
+			"CCD_FLAG_RMA_MODE", "%c",
+			factory_mode && (ccd_info.ccd_flags &
+					 CCD_FLAG_RMA_MODE_ENABLED) ?
+				'Y' :
+				'N');
 	} else {
 		printf("State: %s\n", state);
 		printf("Password: %s\n", password);
@@ -3838,17 +3929,26 @@ static int parse_wpsrs(const char *opt, struct arv_config_wpds *wpds)
 	struct arv_config_wpd *wpd;
 
 	ptr = malloc(len + 1);
+	if (!ptr)
+		return 0;
 	strcpy(ptr, opt);
 	p = strtok(ptr, delim);
 
 	while (p != NULL) {
 		if (read_hex_byte_string(p, &b)) {
-			wpd = &wpds->data[rv / 2];
-			if (rv % 2 == 0) {
-				wpd->expected_value = b;
-			} else {
-				wpd->mask = b;
-				wpd->state = arv_config_setting_state_present;
+			/*
+			 * Currently we only support up to 3 register pairs in
+			 * struct arv_config_wpds.
+			 */
+			if (rv < 6) {
+				wpd = &wpds->data[rv / 2];
+				if (rv % 2 == 0) {
+					wpd->expected_value = b;
+				} else {
+					wpd->mask = b;
+					wpd->state =
+					  arv_config_setting_state_present;
+				}
 			}
 			rv++;
 		} else {
@@ -4285,6 +4385,20 @@ static void process_rma(struct transfer_descriptor *td, const char *authcode,
 			exit(update_error);
 		}
 
+		if (response_size + 1 != sizeof(rma_response)) {
+			fprintf(stderr,
+				"Error in the size of response,"
+				" %zu.\n", response_size);
+			exit(update_error);
+		}
+
+		for (i = 0; i < response_size; i++) {
+			if (!isalnum(((const char *)rma_response)[i])) {
+				fprintf(stderr, "invalid challenge\n");
+				exit(update_error);
+			}
+		}
+
 		if (show_machine_output) {
 			rma_response[response_size] = '\0';
 			print_machine_output("CHALLENGE", "%s", rma_response);
@@ -4354,7 +4468,8 @@ static int process_set_strongbox(struct transfer_descriptor *td, uint8_t arg)
 	 * support has been out for a while.
 	 */
 	if (targ.shv[1].major < 5 ||
-	    (targ.shv[1].major < 7 && targ.shv[1].minor < 320)) {
+	    (targ.shv[1].major < 7 &&
+	     (targ.shv[1].minor < 320 || targ.shv[1].minor == 350))) {
 		printf("%s: skip command\n", __func__);
 		return 0;
 	}
@@ -4964,6 +5079,14 @@ static void print_ti50_misc_status(uint32_t misc_status, uint32_t version)
 	printf("  rdd_detected:          %d\n",
 	       (misc_status & METRICSV_RDD_IS_DETECTED_MASK) >>
 		       METRICSV_RDD_IS_DETECTED_SHIFT);
+	if (version < 5)
+		return;
+	printf("  valid_ek:              %d\n",
+	       (misc_status & METRICSV_VALID_EK_MASK) >>
+		       METRICSV_VALID_EK_SHIFT);
+	printf("  valid_uds_sk:          %d\n",
+	       (misc_status & METRICSV_VALID_UDS_SK_MASK) >>
+		       METRICSV_VALID_UDS_SK_SHIFT);
 }
 
 static int print_ti50_stats(struct ti50_stats_v0 *stats_v0, size_t size)
@@ -5050,10 +5173,15 @@ static int process_ti50_get_metrics(struct transfer_descriptor *td,
 
 static void print_ti50_device_id_field(const char *name,
 				       struct ti50_device_ids_field id,
+				       bool is_rma_field,
 				       bool show_machine_output)
 {
 	if (show_machine_output) {
 		printf("FIELD_%s_SIZE=%u\n", name, id.size);
+		printf("FIELD_%s_RMA=%s\n", name,
+		       id.size == 0xff ? "NA" :
+		       is_rma_field    ? "Y" :
+					 "N");
 		printf("FIELD_%s=", name);
 	} else {
 		printf("%12s (%3u): ", name, id.size);
@@ -5089,6 +5217,8 @@ static void print_ti50_device_id_header(struct ti50_device_ids_response *ids,
 
 	if (show_machine_output) {
 		print_machine_output("VERSION", "%u", ids->header.version);
+		print_machine_output("VERSION_MINOR", "%u",
+				     ids->header.version_minor);
 		print_machine_output("STATUS", "%u", ids->header.status);
 		print_machine_output("VALID", "%s", valid);
 		print_machine_output("FINALIZED", "%s", finalized);
@@ -5103,6 +5233,7 @@ static void print_ti50_device_id_header(struct ti50_device_ids_response *ids,
 		print_machine_output("TOTAL_FIELDS_SIZE", "%u", size);
 	} else {
 		printf("Version: %u\n", ids->header.version);
+		printf("Version Minor: %u\n", ids->header.version_minor);
 		printf("Status: %u\n", ids->header.status);
 		printf("Valid: %s\n", valid);
 		printf("Finalized: %s\n", finalized);
@@ -5134,19 +5265,26 @@ static int print_ti50_device_ids(struct ti50_device_ids_response *ids,
 				 bool show_machine_output)
 {
 	size_t i;
+	/* RMA status added in 1.1 */
+	bool supports_rma = ids->header.version > 1 ||
+			    (ids->header.version_minor != 0xff &&
+			     ids->header.version_minor > 0);
 
 	if (ids->header.version == 0xff) {
 		printf("fields unset");
 		return 0;
 	}
+
 	if (ids->header.version != TI50_DEVICE_IDS_VERSION) {
 		printf("unsupported device ids version");
 		return 1;
 	}
 
 	for (i = 0; i < ARRAY_SIZE(ti50_device_id_fields); i++) {
-		print_ti50_device_id_field(ti50_device_id_fields[i].name,
-					   ids->ids[i], show_machine_output);
+		print_ti50_device_id_field(
+			ti50_device_id_fields[i].name, ids->ids[i],
+			supports_rma && !!(ids->header.rma_fields & (1 << i)),
+			show_machine_output);
 	}
 	return 0;
 }
@@ -5238,6 +5376,9 @@ static int process_ti50_device_ids(struct transfer_descriptor *td,
 	} else if (!strcasecmp("get_info", arg)) {
 		return process_ti50_get_device_ids(td, STORAGE_INFO,
 						   show_machine_output);
+	} else if (!strcasecmp("get_rma", arg)) {
+		return process_ti50_get_device_ids(td, STORAGE_RMA,
+						   show_machine_output);
 	} else if (!strcasecmp("get_scratch", arg)) {
 		return process_ti50_get_device_ids(td, STORAGE_NVMEM,
 						   show_machine_output);
@@ -5246,6 +5387,9 @@ static int process_ti50_device_ids(struct transfer_descriptor *td,
 		request_size = 1;
 	} else if (!strcasecmp("delete_scratch", arg)) {
 		request.subcmd = DEVICE_ID_DELETE_SCRATCH;
+		request_size = 1;
+	} else if (!strcasecmp("delete_rma", arg)) {
+		request.subcmd = DEVICE_ID_DELETE_RMA;
 		request_size = 1;
 	} else {
 		/*
@@ -5587,6 +5731,7 @@ int main(int argc, char *argv[])
 	bool set_strongbox = false;
 	uint8_t set_strongbox_arg = 0;
 	int upload_owner_config = 0;
+	int upload_boot_svc_msg = 0;
 	int download_owner_config = 0;
 
 	/*
@@ -5601,6 +5746,7 @@ int main(int argc, char *argv[])
 		{ 'H', &erase_ap_ro_hash },
 		{ 'j', &upload_owner_config },
 		{ 'k', &ccd_lock },
+		{ 'N', &upload_boot_svc_msg },
 		{ 'o', &ccd_open },
 		{ 'P', &password },
 		{ 'p', &td.post_reset },
@@ -5717,6 +5863,36 @@ int main(int argc, char *argv[])
 					arv_config_setting_state_not_present;
 
 				rv = parse_wpsrs(optarg, &arv_config_wpds);
+
+				/*
+				 * TODO(b/514254290): Currently GSC firmware and
+				 * gsctool only support up to 3 register pairs.
+				 * Some newer flash chips (like Macronix)
+				 * provide more (e.g., Security and
+				 * Configuration registers). For now, we drop
+				 * any registers beyond SR3 and trim trailing
+				 * empty registers to remain compatible with
+				 * existing GSC firmware.
+				 */
+				if (rv > 6) {
+					printf("warning: ignoring registers "
+					  "beyond SR3 (b/514254290)\n");
+					rv = 6;
+				}
+
+				if (rv == 6 &&
+				    arv_config_wpds.data[2].mask == 0) {
+					rv = 4;
+					arv_config_wpds.data[2].state =
+					  arv_config_setting_state_not_present;
+				}
+				if (rv == 4 &&
+				    arv_config_wpds.data[1].mask == 0) {
+					rv = 2;
+					arv_config_wpds.data[1].state =
+					  arv_config_setting_state_not_present;
+				}
+
 				if (rv == 2 || rv == 4 || rv == 6) {
 					arv_config_wpsr_choice =
 						arv_config_wpsr_choice_set;
@@ -5956,7 +6132,7 @@ int main(int argc, char *argv[])
 	    !openbox_desc_file && !tstamp && !tpm_mode && (wp == WP_NONE) &&
 	    !get_chassis_open && !get_dev_ids && !get_aprov_reset_counts &&
 	    !upload_owner_config && !parse_device_ids && !set_strongbox &&
-	    !download_owner_config && !spi_drive) {
+	    !download_owner_config && !upload_boot_svc_msg) {
 		num_images = argc - optind;
 		if (num_images <= 0) {
 			fprintf(stderr,
@@ -5992,7 +6168,8 @@ int main(int argc, char *argv[])
 		if (binary_vers)
 			exit(0);
 	} else {
-		if (optind < argc)
+		if (!download_owner_config && !upload_owner_config &&
+		    !upload_boot_svc_msg && (optind < argc))
 			printf("Ignoring binary image %s\n", argv[optind]);
 	}
 
@@ -6001,11 +6178,15 @@ int main(int argc, char *argv[])
 	     !!get_boot_mode + !!openbox_desc_file + !!factory_mode +
 	     (wp != WP_NONE) + !!get_endorsement_seed + !!erase_ap_ro_hash +
 	     !!set_capability + !!get_clog + !!get_console +
-	     !!upload_owner_config + !!download_owner_config) > 1) {
-		fprintf(stderr,
-			"Error: options "
-			"-e, -F, -g, -H, -I, -i, -j -k, -L, -l, -O, -o, -P, -Q,"
-			"-r, -U, -x and -w are mutually exclusive\n");
+	     !!upload_owner_config + !!download_owner_config +
+	     !!upload_boot_svc_msg) > 1) {
+		const char *opts = "eFgHIijkLlNOoPQrUXxw";
+		size_t i;
+
+		fprintf(stderr, "Error: options ");
+		for (i = 0; i < strlen(opts) - 1; i++)
+			fprintf(stderr, " -%c,", opts[i]);
+		fprintf(stderr, " and %c are mutually exclusive\n", opts[i]);
 		exit(update_error);
 	}
 
@@ -6047,11 +6228,21 @@ int main(int argc, char *argv[])
 	/* Perform run selection of GSC device now that we have a connection */
 	gsc_dev = determine_gsc_type(&td);
 
-	if (upload_owner_config || download_owner_config) {
+	if (upload_owner_config || download_owner_config ||
+	    upload_boot_svc_msg) {
 		if (gsc_dev != GSC_DEVICE_NT) {
-			fprintf(stderr, "Owner's config exists only "
-					"on opentitan devices\n");
+			fprintf(stderr, "Requested operation is supported  "
+					"on opentitan devices only\n");
 			exit(1);
+		}
+
+		if (upload_boot_svc_msg) {
+			if ((argc - optind) != 1) {
+				fprintf(stderr,
+					"Boot SVC blob file name is required\n");
+				exit(1);
+			}
+			send_boot_svc_msg(&td, argv[optind]);
 		}
 
 		if ((argc - optind) != 1) {
